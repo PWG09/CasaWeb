@@ -1,12 +1,22 @@
-import { NextResponse } from "next/server";
-import { saveSubscription, type BrowserPushSubscription, type UserId } from "@/lib/house";
+import { fail, forUser } from "@/lib/api";
+import { saveSubscription } from "@/lib/house";
 
-export async function POST(request: Request) {
-  try {
-    const body = await request.json() as { userId?: UserId; subscription?: PushSubscriptionJSON };
-    const subscription = body.subscription as BrowserPushSubscription | undefined;
-    if (!body.userId || !subscription?.endpoint || !subscription.keys?.p256dh || !subscription.keys.auth) return NextResponse.json({ error: "Suscripción inválida." }, { status: 400 });
-    await saveSubscription(body.userId, subscription);
-    return NextResponse.json({ ok: true });
-  } catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "No se pudo registrar el dispositivo." }, { status: 503 }); }
+// Real browsers only use these push services. Anything else could make our server call a stranger's address.
+const PUSH_HOSTS = /(^|\.)(fcm\.googleapis\.com|push\.services\.mozilla\.com|push\.apple\.com|notify\.windows\.com)$/;
+
+function isPushEndpoint(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 1000 || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  return url.protocol === "https:" && PUSH_HOSTS.test(url.hostname);
 }
+
+export const POST = (request: Request) =>
+  forUser(async (userId) => {
+    const body = await request.json().catch(() => null);
+    const { p256dh, auth } = body?.keys ?? {};
+    if (!isPushEndpoint(body?.endpoint) || typeof p256dh !== "string" || typeof auth !== "string") {
+      return fail("Suscripción no válida.", 400);
+    }
+    await saveSubscription(userId, { endpoint: body.endpoint, keys: { p256dh, auth } });
+    return { ok: true };
+  });

@@ -1,47 +1,34 @@
-# Casa Comun
+# Casa Común
 
-App Next.js para coordinar una casa entre Carlos W, Jorge A y Luis M.
+App Next.js para coordinar una casa entre Carlos W, Jorge A y Luis M: listas de compras compartidas y avisos cuando alguien necesita la casa.
 
 ## Desarrollo
 
 ```bash
-npm install
+npm ci
+cp .env.example .env.local   # completa los valores
 npm run dev
 ```
 
-Cuentas demo:
+## Configuración
 
-- `carlos` / `Casa123`
-- `jorge` / `Casa123`
-- `luis` / `Casa123`
+1. Crea un proyecto en Supabase y ejecuta `supabase/schema.sql` en el SQL Editor.
+2. Copia las variables de `.env.example` a Vercel con tus valores.
 
-## Sincronizacion y notificaciones
+Las contraseñas viven solo en el servidor (`CASA_PASSWORD_*`, mínimo 12 caracteres). Cambiar una contraseña cierra la sesión de esa persona en todos sus dispositivos. No uses `Casa123`: aparece en el historial público del repositorio.
 
-La app usa Supabase para compartir las listas y el estado de la casa. Ejecuta `supabase/schema.sql` en el SQL Editor de tu proyecto Supabase.
+Los avisos aparecen solo cuando están las tres variables `VAPID`. En iPhone y iPad hay que añadir la web a la pantalla de inicio antes de activarlos.
 
-Configura estas variables en Vercel y en `.env.local`:
+## Cómo funciona
 
-```env
-SUPABASE_URL=https://tu-proyecto.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=...
-NEXT_PUBLIC_VAPID_PUBLIC_KEY=...
-VAPID_PRIVATE_KEY=...
-VAPID_SUBJECT=mailto:tu-correo@example.com
-```
+- Todas las rutas de `/api` exigen iniciar sesión.
+- Cada cambio se aplica sobre la última versión guardada, así dos personas pueden editar a la vez sin borrarse cambios.
+- La app se actualiza cada 10 segundos mientras está en pantalla.
 
-Tambien se acepta `NEXT_PUBLIC_SUPABASE_URL` como nombre alternativo para la URL. No uses la publishable key como `SUPABASE_SERVICE_ROLE_KEY`: son credenciales distintas.
-
-Genera las claves con:
-
-```bash
-npx web-push generate-vapid-keys
-```
-
-La clave privada debe permanecer solo en Vercel. En iPhone/iPad, el usuario debe agregar la web a la pantalla de inicio antes de activar notificaciones. El cliente consulta el estado cada segundo y las rutas `/api/state` y `/api/push` gestionan la persistencia y los avisos.
-
-## Validacion
+## Validación
 
 ```bash
 npm run lint
+npm run typecheck
 npm run build
 ```
