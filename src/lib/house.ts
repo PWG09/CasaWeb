@@ -1,91 +1,89 @@
 import webpush from "web-push";
+import { applyAction, users, type Action, type HouseState, type UserId } from "@/lib/users";
 
-export type UserId = "carlos" | "jorge" | "luis";
-export type Item = { id: number; text: string; done: boolean; completedAt?: string };
-export type Lists = Record<UserId, Item[]>;
-export type HouseState = { id: string; lists: Lists; occupiedBy: UserId | null; updatedAt: string };
-export type BrowserPushSubscription = { endpoint: string; keys: { p256dh: string; auth: string } };
-
-export const users = [
-  { id: "carlos", name: "Carlos W", initials: "CW", color: "coral" },
-  { id: "jorge", name: "Jorge A", initials: "JA", color: "blue" },
-  { id: "luis", name: "Luis M", initials: "LM", color: "green" },
-] as const;
-
-export const initialState: HouseState = {
-  id: "main-home",
-  lists: {
-    carlos: [{ id: 1, text: "Leche", done: false }, { id: 2, text: "Papel de cocina", done: true }],
-    jorge: [{ id: 3, text: "Jabón para platos", done: false }],
-    luis: [{ id: 4, text: "Café", done: false }, { id: 5, text: "Bombillas", done: false }],
-  },
-  occupiedBy: null,
-  updatedAt: new Date(0).toISOString(),
-};
-
-const supabaseUrl = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-function requireConfig() {
-  if (!supabaseUrl || !supabaseKey) throw new Error("Faltan SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY en el entorno de Vercel.");
-  return { supabaseUrl, supabaseKey };
-}
+const DAY = 86_400_000;
+type Row = HouseState & { id: string; updated_at: string };
+type PushSubscription = { endpoint: string; keys: { p256dh: string; auth: string } };
 
 async function supabase<T>(path: string, init?: RequestInit): Promise<T> {
-  const { supabaseUrl, supabaseKey } = requireConfig();
-  const response = await fetch(`${supabaseUrl}/rest/v1/${path}`, {
+  const url = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !key) throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
+  const response = await fetch(`${url}/rest/v1/${path}`, {
     ...init,
-    headers: { apikey: supabaseKey, Authorization: `Bearer ${supabaseKey}`, "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    headers: { apikey: key, Authorization: `Bearer ${key}`, "Content-Type": "application/json", ...init?.headers },
     cache: "no-store",
+    signal: AbortSignal.timeout(8000),
   });
-  if (!response.ok) throw new Error(`Supabase ${response.status}: ${await response.text()}`);
   const text = await response.text();
+  if (!response.ok) throw new Error(`Supabase ${response.status}: ${text}`);
   return (text ? JSON.parse(text) : null) as T;
 }
 
-export async function getState(): Promise<HouseState> {
-  const rows = await supabase<HouseState[]>("house_state?id=eq.main-home&select=*");
-  const state = rows[0] ?? initialState;
-  const now = Date.now();
-  let changed = false;
-  const lists = Object.fromEntries(Object.entries(state.lists).map(([userId, items]) => {
-    const nextItems = items.flatMap((item) => {
-      if (!item.done) return [item];
-      if (!item.completedAt) { changed = true; return [{ ...item, completedAt: new Date(now).toISOString() }]; }
-      if (now - new Date(item.completedAt).getTime() >= 24 * 60 * 60 * 1000) { changed = true; return []; }
-      return [item];
-    });
-    return [userId, nextItems];
-  })) as Lists;
-  const cleaned = { ...state, lists };
-  return changed ? saveState({ ...cleaned, updatedAt: new Date(now).toISOString() }) : cleaned;
+async function readRow(): Promise<Row> {
+  const [row] = await supabase<Row[]>("house_state?id=eq.main-home&select=*");
+  if (!row) throw new Error("house_state has no main-home row. Run supabase/schema.sql.");
+  return row;
 }
 
-export async function saveState(state: HouseState): Promise<HouseState> {
-  const rows = await supabase<HouseState[]>("house_state?on_conflict=id", {
-    method: "POST",
-    headers: { Prefer: "resolution=merge-duplicates,return=representation" },
-    body: JSON.stringify({ ...state, updated_at: state.updatedAt, updatedAt: undefined }),
-  });
-  return rows[0] ?? state;
+/** Finished items disappear 24 hours after they are checked. */
+function withoutExpired({ lists, occupiedBy }: HouseState): HouseState {
+  const fresh = users.map(({ id }) => [
+    id,
+    (lists[id] ?? []).filter((item) => !item.done || !item.completedAt || Date.now() - Date.parse(item.completedAt) < DAY),
+  ]);
+  return { lists: Object.fromEntries(fresh), occupiedBy };
 }
 
-export async function saveSubscription(userId: UserId, subscription: BrowserPushSubscription) {
-  return supabase("push_subscriptions?on_conflict=endpoint", {
+export const getState = async () => withoutExpired(await readRow());
+
+/** Applies one change to the latest saved state. If someone else saved first, it retries on top of their version. */
+export async function change(action: Action, userId: UserId): Promise<HouseState> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const row = await readRow();
+    const next = applyAction(withoutExpired(row), action, userId);
+    const saved = await supabase<Row[]>(
+      `house_state?id=eq.main-home&updated_at=eq.${encodeURIComponent(row.updated_at)}`,
+      {
+        method: "PATCH",
+        headers: { Prefer: "return=representation" },
+        body: JSON.stringify({ ...next, updated_at: new Date().toISOString() }),
+      },
+    );
+    if (saved.length) return next;
+  }
+  throw new Error("Could not save: too many simultaneous changes");
+}
+
+export const saveSubscription = (userId: UserId, { endpoint, keys }: PushSubscription) =>
+  supabase("push_subscriptions?on_conflict=endpoint", {
     method: "POST",
     headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-    body: JSON.stringify({ user_id: userId, endpoint: subscription.endpoint, subscription }),
+    body: JSON.stringify({ user_id: userId, endpoint, subscription: { endpoint, keys } }),
   });
-}
 
-export async function notifyOtherUsers(sender: UserId, payload: { title: string; body: string }) {
-  const rows = await supabase<{ subscription: BrowserPushSubscription }[]>(`push_subscriptions?user_id=not.eq.${sender}&select=subscription`);
-  const publicKey = process.env.VAPID_PUBLIC_KEY;
+/** Tells the other people at home that someone needs the house. */
+export async function notifyOthers(sender: UserId) {
+  const publicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
   const privateKey = process.env.VAPID_PRIVATE_KEY;
-  if (!publicKey || !privateKey) return;
-  webpush.setVapidDetails(process.env.VAPID_SUBJECT ?? "mailto:admin@example.com", publicKey, privateKey);
-  await Promise.all(rows.map(async ({ subscription }) => {
-    try { await webpush.sendNotification(subscription, JSON.stringify(payload)); }
-    catch (error: unknown) { if ((error as { statusCode?: number }).statusCode === 404 || (error as { statusCode?: number }).statusCode === 410) return; }
-  }));
+  const subject = process.env.VAPID_SUBJECT;
+  if (!publicKey || !privateKey || !subject) return;
+
+  webpush.setVapidDetails(subject, publicKey, privateKey);
+  const name = users.find((user) => user.id === sender)?.name;
+  const payload = JSON.stringify({ title: `${name} necesita la casa`, body: "Revisa Casa Común para ver el aviso." });
+  const rows = await supabase<{ subscription: PushSubscription }[]>(`push_subscriptions?user_id=neq.${sender}&select=subscription`);
+
+  await Promise.all(
+    rows.map(async ({ subscription }) => {
+      try {
+        await webpush.sendNotification(subscription, payload, { timeout: 8000 });
+      } catch (error) {
+        const status = (error as { statusCode?: number }).statusCode;
+        if (status !== 404 && status !== 410) return console.error("push_failed", status);
+        // The phone removed the subscription, so forget it.
+        await supabase(`push_subscriptions?endpoint=eq.${encodeURIComponent(subscription.endpoint)}`, { method: "DELETE" });
+      }
+    }),
+  );
 }

@@ -1,20 +1,32 @@
-import { NextResponse } from "next/server";
-import { getState, notifyOtherUsers, saveState, type UserId } from "@/lib/house";
+import { after } from "next/server";
+import { fail, forUser } from "@/lib/api";
+import { change, getState, notifyOthers } from "@/lib/house";
+import { isUserId, type Action } from "@/lib/users";
 
-export const dynamic = "force-dynamic";
-
-export async function GET() {
-  try { return NextResponse.json(await getState()); }
-  catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "No se pudo leer el estado." }, { status: 503 }); }
+function parseAction(body: unknown): Action | null {
+  const b = (body ?? {}) as Record<string, unknown>;
+  if (b.type === "house" && typeof b.busy === "boolean") return { type: "house", busy: b.busy };
+  if (!isUserId(b.list)) return null;
+  if (b.type === "add" && typeof b.text === "string") {
+    const text = b.text.trim();
+    return text && text.length <= 120 ? { type: "add", list: b.list, text } : null;
+  }
+  if (b.type === "check" && Number.isInteger(b.id) && typeof b.done === "boolean") {
+    return { type: "check", list: b.list, id: b.id as number, done: b.done };
+  }
+  return null;
 }
 
-export async function POST(request: Request) {
-  try {
-    const body = await request.json() as { userId?: UserId; lists?: Record<UserId, { id: number; text: string; done: boolean; completedAt?: string }[]>; occupiedBy?: UserId | null; message?: { title: string; body: string } };
-    if (!body.userId || !["carlos", "jorge", "luis"].includes(body.userId)) return NextResponse.json({ error: "Usuario inválido." }, { status: 400 });
-    const current = await getState();
-    const state = await saveState({ id: "main-home", lists: body.lists ?? current.lists, occupiedBy: body.occupiedBy === undefined ? current.occupiedBy : body.occupiedBy, updatedAt: new Date().toISOString() });
-    if (body.message) await notifyOtherUsers(body.userId, body.message);
-    return NextResponse.json(state);
-  } catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "No se pudo guardar el estado." }, { status: 503 }); }
-}
+export const GET = () => forUser(() => getState());
+
+export const POST = (request: Request) =>
+  forUser(async (userId) => {
+    const action = parseAction(await request.json().catch(() => null));
+    if (!action) return fail("Cambio no válido.", 400);
+    const state = await change(action, userId);
+    if (action.type === "house" && action.busy) {
+      // Sent after the reply, so a slow phone network never delays the app.
+      after(() => notifyOthers(userId).catch((error) => console.error("notify_failed", error)));
+    }
+    return state;
+  });
